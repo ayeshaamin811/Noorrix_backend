@@ -1,5 +1,8 @@
+from datetime import timedelta
+
 import pytest
 from django.urls import reverse
+from django.utils import timezone
 
 from apps.cars.models import Car
 
@@ -20,6 +23,20 @@ def make_car(**overrides):
 
 def ids(results):
     return [car['id'] for car in results]
+
+
+def make_cars_oldest_first(*specs):
+    """One car per dict of overrides, each added an hour after the one before.
+
+    created_at is auto_now_add and can tie for cars created back to back, so
+    it is set explicitly here."""
+    start = timezone.now() - timedelta(days=30)
+    cars = []
+    for hours, overrides in enumerate(specs):
+        car = make_car(**overrides)
+        Car.objects.filter(pk=car.pk).update(created_at=start + timedelta(hours=hours))
+        cars.append(car)
+    return cars
 
 
 @pytest.mark.django_db
@@ -199,3 +216,53 @@ class TestOrdering:
     def test_unknown_ordering_falls_back_to_newest_first(self, api_client):
         first, second = make_car(), make_car()
         assert ids(api_client.get(URL, {'ordering': 'title'}).data) == [second.id, first.id]
+
+    def test_default_order_is_available_then_reserved_then_sold(self, api_client):
+        available, reserved, sold = make_cars_oldest_first(
+            {'status': 'available'}, {'status': 'reserved'}, {'status': 'sold'},
+        )
+        data = api_client.get(URL, {'page': 1}).data
+        assert ids(data['results']) == [available.id, reserved.id, sold.id]
+
+    def test_requested_ordering_applies_inside_each_status_group(self, api_client):
+        sold_high = make_car(status='sold', price=30000)
+        sold_cheapest = make_car(status='sold', price=1000)
+        reserved_high = make_car(status='reserved', price=25000)
+        reserved_low = make_car(status='reserved', price=2000)
+        available_high = make_car(status='available', price=20000)
+        available_low = make_car(status='available', price=5000)
+        data = api_client.get(URL, {'page': 1, 'ordering': 'price'}).data
+        assert ids(data['results']) == [
+            available_low.id, available_high.id,
+            reserved_low.id, reserved_high.id,
+            sold_cheapest.id, sold_high.id,
+        ]
+
+    def test_status_order_holds_across_pages(self, api_client):
+        cars = make_cars_oldest_first(*[
+            {'status': status}
+            for status in ('available', 'reserved', 'sold', 'available', 'sold',
+                           'reserved', 'available', 'sold')
+        ])
+        seen, page, has_next = [], 1, True
+        while has_next:
+            data = api_client.get(URL, {'page': page, 'page_size': 3}).data
+            seen += data['results']
+            page, has_next = page + 1, data['next'] is not None
+        assert page - 1 == 3
+        assert [car['status'] for car in seen] == (
+            ['available'] * 3 + ['reserved'] * 2 + ['sold'] * 3
+        )
+        assert sorted(ids(seen)) == sorted(car.id for car in cars)
+
+    def test_plain_array_uses_the_same_order(self, api_client):
+        old_available, new_available, reserved, old_sold, new_sold = make_cars_oldest_first(
+            {'status': 'available'}, {'status': 'available'}, {'status': 'reserved'},
+            {'status': 'sold'}, {'status': 'sold'},
+        )
+        plain = api_client.get(URL).data
+        assert isinstance(plain, list)
+        assert ids(plain) == [
+            new_available.id, old_available.id, reserved.id, new_sold.id, old_sold.id,
+        ]
+        assert plain == api_client.get(URL, {'page': 1}).data['results']
