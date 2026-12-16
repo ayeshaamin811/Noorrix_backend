@@ -1,6 +1,6 @@
 from collections import defaultdict
 
-from django.db.models import Q
+from django.db.models import Case, IntegerField, Q, Value, When
 from django.shortcuts import get_object_or_404
 from django.utils.text import slugify
 from rest_framework import generics, status
@@ -40,6 +40,14 @@ RANGE_FILTERS = ("price", "mileage")
 ORDERINGS     = ("price", "-price", "mileage", "-mileage", "year", "-year", "-created_at")
 DEFAULT_ORDERING = "-created_at"
 
+# Available first, then reserved, sold last.
+STATUS_RANK = Case(
+    When(status=CarStatus.AVAILABLE, then=Value(0)),
+    When(status=CarStatus.RESERVED, then=Value(1)),
+    default=Value(2),
+    output_field=IntegerField(),
+)
+
 
 def _makes_for_brand(brand_slug):
     """Stored make names whose slug starts with the brand slug at a word
@@ -69,8 +77,11 @@ class CarListView(generics.ListAPIView):
       non-numeric values are ignored)
     - ``brand`` (slug prefix on make, for the brand page)
 
-    ``?ordering=`` is one of ``ORDERINGS`` (default newest first); ``id`` is
-    always the final tiebreaker so a car can't land on two pages.
+    Cars are always sorted by status first: available, then reserved, then sold.
+    ``?ordering=`` is one of ``ORDERINGS`` (default newest first) and applies
+    inside each status group; ``id`` is always the final tiebreaker so a car
+    can't land on two pages. Sorting happens before paginating, so the groups
+    hold across pages.
     """
 
     serializer_class   = CarListSerializer
@@ -110,7 +121,7 @@ class CarListView(generics.ListAPIView):
         ordering = params.get("ordering")
         if ordering not in ORDERINGS:
             ordering = DEFAULT_ORDERING
-        return qs.order_by(ordering, "id")
+        return qs.order_by(STATUS_RANK, ordering, "id")
 
 
 class CarDetailView(generics.RetrieveAPIView):
